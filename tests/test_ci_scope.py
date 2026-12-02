@@ -189,21 +189,56 @@ def menu():
         self.assertNotEqual(verify.without_shell_header(cr), verify.without_shell_header(lf))
 
 
-    def test_nested_packages_are_in_runtime_inventory_and_full_discovery(self):
+    def test_package_discovery_preserves_actual_initializer_and_load_tests_cases(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / "test_top.py").touch()
-            package = root / "nested"
+            tests = root / "tests"
+            tests.mkdir()
+            marker = root / "executed.txt"
+            def test_source(class_name, value):
+                return ("import unittest\nfrom pathlib import Path\n"
+                        f"class {class_name}(unittest.TestCase):\n"
+                        "    def test_case(self):\n"
+                        f"        with Path({str(marker)!r}).open('a') as out:\n"
+                        f"            out.write({value!r} + '\\n')\n")
+            (tests / "testflat.py").write_text(test_source("FlatTests", "flat"))
+            package = tests / "nested"
             package.mkdir()
-            (package / "__init__.py").touch()
-            (package / "test_feature.py").touch()
-            modules = verify.test_inventory(root)
-            self.assertEqual(modules, {"test_top.py", "nested/test_feature.py"})
-            self.assertEqual(verify.selected_names(verify.select({"simple_connect.py"}, modules)),
-                             ["nested.test_feature", "test_top"])
-            self.assertEqual(verify.selected_names(verify.select(
-                {"tests/nested/test_feature.py"}, modules)), ["nested.test_feature"])
-            self.assertTrue(verify.full_plan(modules).discover)
+            (package / "__init__.py").write_text(test_source("PackageTests", "initializer") +
+                "def load_tests(loader, suite, pattern):\n"
+                "    from . import extra_cases\n"
+                "    suite.addTests(loader.loadTestsFromModule(extra_cases))\n"
+                "    return suite\n")
+            (package / "extra_cases.py").write_text(test_source("HookTests", "hook"))
+            # Canonical discovery defers to load_tests; directly executing
+            # every nested test_*.py module would run an unwanted case.
+            (package / "test_feature.py").write_text(test_source("HiddenTests", "not selected"))
+            standalone = tests / "standalone"
+            standalone.mkdir()
+            (standalone / "__init__.py").write_text(test_source("OnlyInitializer", "standalone"))
+            modules = verify.test_inventory(tests)
+            self.assertEqual(modules, {"testflat.py", "nested/__init__.py",
+                                       "nested/test_feature.py", "standalone/__init__.py"})
+            runtime = verify.select({"simple_connect.py"}, modules)
+            self.assertTrue(runtime.discover)
+            self.assertTrue(runtime.package)
+            scoped = verify.select({"tests/nested/test_feature.py"}, modules)
+            self.assertTrue(scoped.discover)
+            self.assertFalse(scoped.package)
+            self.assertTrue(verify.select({"tests/nested/__init__.py"}, modules).discover)
+            self.assertTrue(verify.select({"tests/testflat.py"}, modules).discover)
+            self.assertTrue(verify.select({"simple_connect.py"}, modules,
+                                          manager_change="menu-copy").discover)
+            self.assertEqual(verify.select({"README.md"}, modules), verify.Plan())
+            self.assertEqual(verify.select({"tests/nested/__init__.py"}, modules,
+                                          formatting=frozenset({"tests/nested/__init__.py"})),
+                             verify.Plan(syntax={"tests/nested/__init__.py"}))
+            # Execute the same test path as the verifier, not merely the names.
+            for plan in (runtime, scoped):
+                marker.unlink(missing_ok=True)
+                verify.run_tests(plan, root)
+                self.assertCountEqual(marker.read_text().splitlines(),
+                                      ["flat", "initializer", "hook", "standalone"])
 
     def test_real_checkout_manager_copy_pin_and_local_base(self):
         with TemporaryDirectory() as directory:

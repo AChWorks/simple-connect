@@ -6,6 +6,8 @@ from importlib.util import module_from_spec, spec_from_file_location
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import shutil
+import sys
 import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
@@ -15,6 +17,8 @@ SPEC = spec_from_file_location("simple_connect_release_assets", SCRIPT)
 RELEASE = module_from_spec(SPEC)
 assert SPEC and SPEC.loader
 SPEC.loader.exec_module(RELEASE)
+sys.path.insert(0, str(SCRIPT.parent))
+import verify
 
 
 def digest(data: bytes) -> str:
@@ -46,7 +50,7 @@ class ReleaseAssetsTests(unittest.TestCase):
             self.addCleanup(override.stop)
         self.stage()
 
-    def stage(self, *, version="0.1.0", license_present=True, manager_pin=None):
+    def stage(self, *, version="0.1.0", license_present=True, manager_pin=None, distribution=True):
         wheel_buffer = BytesIO()
         with ZipFile(wheel_buffer, "w") as wheel:
             wheel.writestr(
@@ -71,12 +75,14 @@ class ReleaseAssetsTests(unittest.TestCase):
             "sshuttle-2.0.0-py3-none-any.whl": wheel_data,
         }
         for name, content in payloads.items():
-            (self.mirror / name).write_bytes(content)
+            if distribution:
+                (self.mirror / name).write_bytes(content)
             if name in ("install.sh", "simple_connect.py"):
                 (self.root / name).write_bytes(content)
-        (self.mirror / "SHA256SUMS").write_text(
-            "".join(f"{digest(content)}  {name}\n" for name, content in payloads.items())
-        )
+        if distribution:
+            (self.mirror / "SHA256SUMS").write_text(
+                "".join(f"{digest(content)}  {name}\n" for name, content in payloads.items())
+            )
 
     def test_valid_bundle_is_reproducible_and_flat(self):
         files = RELEASE.verify_inputs()
@@ -89,10 +95,9 @@ class ReleaseAssetsTests(unittest.TestCase):
         )
         self.assertEqual(RELEASE.build(files), checksum)
         self.assertEqual(self.archive.read_bytes(), before)
+        verify.verify_release_archive(self.dist)
         with ZipFile(self.archive) as archive:
-            self.assertEqual(archive.namelist(), list(RELEASE.CONTENTS))
             for name in RELEASE.CONTENTS:
-                self.assertEqual(archive.read(name), files[name])
                 expected_mode = 0o755 if name in ("install.sh", "simple_connect.py") else 0o644
                 self.assertEqual((archive.getinfo(name).external_attr >> 16) & 0o777, expected_mode)
 
@@ -107,23 +112,40 @@ class ReleaseAssetsTests(unittest.TestCase):
             RELEASE.verify_inputs()
 
     def test_source_only_checks_reuse_contract_without_distribution(self):
-        # The source-only path must never touch the staged wheel or dist.
-        with patch.object(RELEASE, "verify_output_parent", side_effect=AssertionError("build access")):
+        shutil.rmtree(self.dist)
+        self.assertFalse(self.dist.exists())
+        with patch.object(sys, "argv", [str(SCRIPT), "--check-source"]):
+            RELEASE.main()
+        self.stage(manager_pin="0" * 64, distribution=False)
+        with self.assertRaisesRegex(SystemExit, "Bootstrap manager pin mismatch"):
             RELEASE.verify_source_contract(RELEASE.checkout_sources())
-            self.assertFalse(self.archive.exists())
-            self.stage(manager_pin="0" * 64)
-            with self.assertRaisesRegex(SystemExit, "Bootstrap manager pin mismatch"):
-                RELEASE.verify_source_contract(RELEASE.checkout_sources())
-            self.stage(version="0.1.0-dev")
-            with self.assertRaisesRegex(SystemExit, "Development version"):
-                RELEASE.verify_source_contract(RELEASE.checkout_sources())
-            self.stage()
-            bootstrap = self.root / "install.sh"
-            content = bootstrap.read_text()
-            bootstrap.write_text(content.split("readonly WHEEL_SHA256=")[0]
-                                 + 'readonly WHEEL_SHA256="' + "0" * 64 + '"\n')
-            with self.assertRaisesRegex(SystemExit, "Bootstrap wheel pin mismatch"):
-                RELEASE.verify_source_contract(RELEASE.checkout_sources())
+        self.stage(version="0.1.0-dev", distribution=False)
+        with self.assertRaisesRegex(SystemExit, "Development version"):
+            RELEASE.verify_source_contract(RELEASE.checkout_sources())
+        self.stage(distribution=False)
+        bootstrap = self.root / "install.sh"
+        content = bootstrap.read_text()
+        bootstrap.write_text(content.split("readonly WHEEL_SHA256=")[0]
+                             + 'readonly WHEEL_SHA256="' + "0" * 64 + '"\n')
+        with self.assertRaisesRegex(SystemExit, "Bootstrap wheel pin mismatch"):
+            RELEASE.verify_source_contract(RELEASE.checkout_sources())
+        self.assertFalse(self.dist.exists())
+
+    def test_independent_archive_check_rejects_inconsistent_output_with_matching_sidecar(self):
+        files = RELEASE.verify_inputs()
+        for name, entries, error in (
+            ("extra", {**files, "foreign.txt": b"unexpected"}, "entry list"),
+            ("missing", {k: v for k, v in files.items() if k != "SHA256SUMS"}, "entry list"),
+            ("payload", {**files, "simple_connect.py": b"not the staged manager"}, "payload differs"),
+        ):
+            with self.subTest(name=name):
+                with ZipFile(self.archive, "w") as archive:
+                    for entry, content in entries.items():
+                        archive.writestr(entry, content)
+                # A valid checksum of a wrong archive must not certify it.
+                self.sidecar.write_text(f"{digest(self.archive.read_bytes())}  {self.archive.name}\n")
+                with self.assertRaisesRegex(SystemExit, error):
+                    verify.verify_release_archive(self.dist)
 
     def test_rejects_tampered_payload(self):
         with (self.mirror / "simple_connect.py").open("ab") as handle:

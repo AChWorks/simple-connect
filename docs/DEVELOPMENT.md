@@ -28,7 +28,7 @@ Update `readonly MANAGER_SHA256` in `install.sh` in the same candidate whenever 
 | Manual release workflow only | Actual package |
 | PR CI selector/workflow, shared/unknown paths or deleted tests | Full validation |
 
-Mixed scopes are deduplicated. The Manager remains coupled. The narrow content classifier proves AST/interpreter/mode equivalence or changes to literal menu rendering text without changing dispatch, conditions or tone. Status/error messages, prompts, dynamic labels and ambiguous shell changes retain ordinary affected validation. Source-only checks verify version metadata and matching manager/wheel pins; they reuse unchanged wheel/build evidence, not a new artifact. Full builds verify actual wheel/license, checksums and archive. PR checks upload no artifacts.
+Mixed scopes are deduplicated. The Manager remains coupled. The narrow content classifier proves AST/interpreter/mode equivalence or changes to literal menu rendering text without changing dispatch, conditions or tone. Status/error messages, prompts, dynamic labels and ambiguous shell changes retain ordinary affected validation. Source-only checks verify version metadata and matching manager/wheel pins; they reuse unchanged wheel/build evidence, not a new artifact. Full builds verify actual wheel/license and independently inspect the produced ZIP entry list, payloads against the staged mirror, integrity and checksum without rebuilding it. PR checks upload no artifacts.
 
 The existing required `source-and-mirror` status still runs for documentation-only PRs. CI prints the exact merge base and result tree. Before integration compare current effective merge inputs to that evidence; reuse it when relevant inputs match and rerun affected checks when drift invalidates it. Protection is not in strict up-to-date mode: a green status alone does not prove a newer merge result. Normal merges do not duplicate PR validation; exceptional direct updates require their own affected validation.
 
@@ -40,7 +40,7 @@ python3 scripts/verify.py --full
 python3 -m unittest discover -s tests -p 'test_host_keys.py'
 ```
 
-Local scope uses the common ancestor; hosted CI validates the actual merge result. Keep tests in standard unittest discovery layout and separate shared helpers for explicit consumer selection. Successful suite output is summarized; failure diagnostics are retained. Use disposable fixtures instead of touching live networking for unrelated changes.
+Local scope uses the common ancestor; hosted CI validates the actual merge result. Keep tests in standard unittest discovery layout and separate shared helpers for explicit consumer selection. If discoverable test packages exist, a selected test run uses canonical discovery to preserve package initializer tests and load_tests hooks; this does not trigger extra builds. Successful suite output is summarized; failure diagnostics are retained. Use disposable fixtures instead of touching live networking for unrelated changes.
 
 ## Build and stage distribution
 

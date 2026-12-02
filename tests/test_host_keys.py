@@ -413,14 +413,26 @@ class HostKeyTests(unittest.TestCase):
             for role in ("SERVER", "CLIENT", "NOT INSTALLED"):
                 with self.subTest(width=width, role=role):
                     choices = assert_menu(sc.menu, role, width, list(range(1, 13)) + [0])
-                    # Preserve the role distinction rather than one exact
-                    # English button label.
+                    # Preserve the action and role identity at the shortcut,
+                    # not the exact English sentence or word order.
+                    for number, target, other in ((1, "SERVER", "CLIENT"),
+                                                   (2, "CLIENT", "SERVER")):
+                        label = choices[number].upper()
+                        self.assertRegex(label, r"\b(?:SET\s*UP|INSTALL|INITIALI[ZS]E|PREPARE|CONFIGURE)\b")
+                        self.assertRegex(label, rf"\b{target}\b")
+                        self.assertNotRegex(label, rf"\b{other}\b")
                     if role == "SERVER":
                         self.assertIn("CLIENT", choices[4].upper())
-                        self.assertIn("SERVER", choices[12].upper())
+                    if role in ("SERVER", "NOT INSTALLED"):
+                        self.assertRegex(choices[12].upper(), r"\bSERVER\b")
+                        self.assertRegex(choices[12].upper(), r"\bFINGERPRINTS?\b")
             with self.subTest(width=width, role="SSH ACCESS"):
                 choices = assert_menu(sc.ssh_access_menu, "CLIENT", width, [1, 2, 3, 4, 0])
-                self.assertIn("PUBLIC", choices[1].upper())
+                label = choices[1].upper()
+                self.assertRegex(label, r"\b(?:ENROLL|ADD|INSTALL|AUTHORI[ZS]E|REGISTER)\b")
+                self.assertRegex(label, r"\bPUBLIC\b")
+                self.assertRegex(label, r"\bKEY\b")
+                self.assertNotRegex(label, r"\bPRIVATE\b")
 
     def test_server_role_refuses_symlinked_role_even_if_contents_server(self):
         with tempfile.TemporaryDirectory() as d:

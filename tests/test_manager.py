@@ -151,18 +151,22 @@ class SimpleConnectTests(unittest.TestCase):
                             self.assertIn(cidr,args)
                         self.assertEqual(args[-1],"0.0.0.0/0")
 
-    def test_expired_confirmation_never_adopts_a_new_session(self):
-        from contextlib import nullcontext
-        state={"status":"PENDING","op":"test","boot":"oldboot",
-               "deadline":1,"original_ssh_connection":"a"}
-        with patch.object(sc,"require_root"),patch.object(sc,"require_client_role"):
-            with patch.object(sc,"locked",return_value=nullcontext()):
-                with patch.object(sc,"read_json",return_value=state):
-                    with patch.object(sc,"boot_id",return_value="oldboot"):
-                        with patch.object(sc,"initial_ssh_connection") as session:
-                            with self.assertRaisesRegex(sc.ConnectError,"expired"):
-                                sc.confirm("test")
-                            session.assert_not_called()
+    def test_expired_or_legacy_confirmation_never_adopts_a_new_session(self):
+        for deadline in ({"deadline": 1}, {"deadline_boot": 100}):
+            with self.subTest(deadline=deadline):
+                state = {"status": "PENDING", "op": "test", "boot": "same",
+                         "ssh_preexisting": ["a"], **deadline}
+                with (patch.object(sc, "require_root"), patch.object(sc, "require_client_role"),
+                      patch.object(sc, "locked", return_value=nullcontext()),
+                      patch.object(sc, "read_json", return_value=state),
+                      patch.object(sc, "boot_id", return_value="same"),
+                      patch.object(sc, "boot_seconds", return_value=100),
+                      patch.object(sc, "initial_ssh_connection") as session,
+                      patch.object(sc, "write_json") as saved):
+                    with self.assertRaisesRegex(sc.ConnectError, "expired"):
+                        sc.confirm("test")
+                    session.assert_not_called()
+                    saved.assert_not_called()
 
     def test_confirm_rejects_wrong_operation(self):
         from contextlib import nullcontext

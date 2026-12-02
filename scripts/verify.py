@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+from hashlib import sha256
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 import os
@@ -11,6 +12,7 @@ import re
 import stat
 import subprocess
 import sys
+from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 TESTS = ROOT / "tests"
@@ -18,6 +20,7 @@ MANAGER = "simple_connect.py"
 INSTALLER = "install.sh"
 MIRROR = "scripts/build-mirror-bundle.sh"
 RELEASE = "scripts/build-release-assets.py"
+RELEASE_ENTRIES = (INSTALLER, MANAGER, "sshuttle-2.0.0-py3-none-any.whl", "SHA256SUMS")
 PACKAGING_TESTS = {MIRROR: "test_mirror_bundle.py", RELEASE: "test_release_assets.py"}
 SCOPE_TEST = "test_ci_scope.py"
 METADATA = {"README.md", "AGENTS.md", ".gitignore", "achworks.yaml"}
@@ -86,6 +89,11 @@ def select(paths: set[str], tests: set[str], *, manager_change: str = "runtime",
             # Unclassified paths, deleted tests, shared fixtures and CI
             # infrastructure can affect any group. Never silently skip them.
             return full_plan(tests)
+    # Package __init__ tests and load_tests hooks can define or select
+    # arbitrary suites. Do not replace their discovery semantics with
+    # individual module names. This widens only an already-required test run.
+    if (plan.tests or plan.cases) and any(name.endswith("/__init__.py") for name in tests):
+        plan.discover = True
     # A full package build already includes the source contract check.
     plan.source_check &= not plan.package
     return plan
@@ -242,12 +250,14 @@ def selected_names(plan: Plan) -> list[str]:
 
 
 def test_inventory(root: Path = TESTS) -> set[str]:
-    # Match the normal unittest package layout. Newly added test packages
-    # participate in runtime selection instead of disappearing from the suite.
-    return {p.relative_to(root).as_posix() for p in root.rglob("test_*.py")
-            if p.is_file() and all((parent / "__init__.py").is_file()
-                                   for parent in p.parents if parent != root
-                                   and root in parent.parents)}
+    # Include package initializers even if the package has no test*.py
+    # modules. Canonical discovery imports them and honors load_tests.
+    candidates = set(root.rglob("test*.py")) | set(root.rglob("__init__.py"))
+    return {p.relative_to(root).as_posix() for p in candidates
+            if p.is_file() and p != root / "__init__.py"
+            and (p.name == "__init__.py" or re.fullmatch(r"test\w*\.py", p.name))
+            and all((parent / "__init__.py").is_file()
+                    for parent in p.parents if parent != root and root in parent.parents)}
 
 
 def changed_paths(base: str, head: str | None = "HEAD", root: Path = ROOT) -> set[str]:
@@ -289,6 +299,34 @@ def run(*args: str, cwd: Path = ROOT) -> None:
                    env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
 
 
+def run_tests(plan: Plan, root: Path = ROOT) -> None:
+    if plan.discover:
+        run(sys.executable, "-m", "unittest", "discover", "-s", "tests", "-q", "-b", cwd=root)
+    elif plan.tests or plan.cases:
+        run(sys.executable, "-m", "unittest", "-q", "-b", *selected_names(plan), cwd=root / "tests")
+
+
+def verify_release_archive(dist: Path) -> None:
+    """Independently inspect actual CLI output, not the builder's assertions."""
+    mirror = dist / "simple-connect-mirror"
+    path = dist / "simple-connect-mirror.zip"
+    if {p.name for p in mirror.iterdir()} != set(RELEASE_ENTRIES):
+        raise SystemExit("Unexpected staged mirror entry set.")
+    with ZipFile(path) as archive:
+        if archive.namelist() != list(RELEASE_ENTRIES):
+            raise SystemExit("Release ZIP entry list differs from the distribution contract.")
+        corrupt = archive.testzip()
+        if corrupt is not None:
+            raise SystemExit(f"Release ZIP integrity check failed: {corrupt}")
+        for name in RELEASE_ENTRIES:
+            if archive.read(name) != (mirror / name).read_bytes():
+                raise SystemExit(f"Release ZIP payload differs from staged mirror: {name}")
+    expected_sidecar = f"{sha256(path.read_bytes()).hexdigest()}  {path.name}\n"
+    if (dist / (path.name + ".sha256")).read_text(encoding="ascii") != expected_sidecar:
+        raise SystemExit("Release ZIP checksum sidecar does not match actual archive.")
+    print("[OK] Independent release ZIP entry list, payloads, integrity and SHA256 sidecar.", flush=True)
+
+
 def verify_package(mirror_regression: bool) -> None:
     run("bash", MIRROR)
     mirror = ROOT / "dist/simple-connect-mirror"
@@ -319,10 +357,11 @@ def verify_package(mirror_regression: bool) -> None:
         path = mirror / name
         if path.stat().st_mode & 0o777 != mode:
             raise SystemExit(f"Unexpected distribution mode: {path}")
-    # Deterministic ZIP reconstruction is covered by the packaging unit tests;
-    # the real builder also validates its archive, pins and exact payload bytes.
+    # Reuse one real ZIP build. Independently verify its correspondence to
+    # the staged mirror and checksum; the builder must not self-certify.
+    run("sha256sum", "-c", "SHA256SUMS", cwd=mirror)
     run(sys.executable, RELEASE)
-    run("sha256sum", "-c", "simple-connect-mirror.zip.sha256", cwd=ROOT / "dist")
+    verify_release_archive(ROOT / "dist")
 
 
 def main() -> None:
@@ -366,12 +405,7 @@ def main() -> None:
             compile(data, path, "exec", dont_inherit=True)
         elif path.endswith(".sh"):
             run("bash", "-n", path)
-    if plan.discover:
-        # Preserve canonical unittest discovery, including package subtrees.
-        run(sys.executable, "-m", "unittest", "discover", "-s", "tests", "-q", "-b")
-    elif plan.tests or plan.cases:
-        # A selected whole module supersedes individual cases in that module.
-        run(sys.executable, "-m", "unittest", "-q", "-b", *selected_names(plan), cwd=TESTS)
+    run_tests(plan)
     if plan.package:
         verify_package(plan.mirror_regression)
     elif plan.source_check:
