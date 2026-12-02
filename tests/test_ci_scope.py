@@ -114,7 +114,7 @@ def menu():
     while True:
         menu_group("SETUP")
         menu_option(3, "Configure" if role == "CLIENT" else "CLIENT only", tone="warn")
-        menu_option(1, "Setup SERVER" + (" (other role)" if role == "CLIENT" else " now"))
+        menu_option(1, "Setup SERVER" + (" (other role)" if role == "CLIENT" else ""))
         if choice == "3":
             configure()
 '''

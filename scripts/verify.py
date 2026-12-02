@@ -82,6 +82,10 @@ def select(paths: set[str], tests: set[str], *, manager_change: str = "runtime",
 def menu_label(node: ast.expr) -> ast.expr | None:
     """Normalize only literal presentation expressions, never dynamic operands."""
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        if not node.value:
+            # Optional suffixes commonly use an empty alternative. Keep
+            # emptiness in the AST so it cannot mask a nonempty label change.
+            return node
         if node.value.strip() and node.value.isprintable():
             return ast.Constant(value="<menu copy>")
     elif isinstance(node, ast.IfExp):
