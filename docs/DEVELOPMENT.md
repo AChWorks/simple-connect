@@ -1,67 +1,61 @@
-# Simple Connect — Development and release verification
+# Simple Connect — development and release verification
 
-For end-user setup, use the [README](../README.md). This document is for maintainers preparing source changes and releases. See the repository's [AGENTS.md](../AGENTS.md) for authoritative engineering, approval and host-safety rules.
+For user setup see [README](../README.md); [AGENTS](../AGENTS.md) owns engineering, approval and host-safety rules.
 
 ## Components
 
-- `simple_connect.py`: single standard-library Python manager; CLI/TTY menu, SSH configuration, systemd unit templates, guard, nftables ownership, setup/uninstall and the sshuttle argv.
-- `install.sh`: minimal HTTPS bootstrap with an exact `MANAGER_SHA256` pin and the official `WHEEL_SHA256`.
-- `scripts/build-mirror-bundle.sh`: creates the exact four-file mirror staging directory.
-- `scripts/build-release-assets.py`: validates and generates a deterministic ZIP and SHA256 sidecar.
-- `tests/`: hermetic test suite and disposable role-PTY fixtures. They do not simulate production Internet access.
-
-Upstream sshuttle is **v2.0.0**, installed privately, with its original LGPL-2.1 license preserved in the wheel. The CLIENT supports Debian 13 amd64 and Python >=3.10, <4.0 on both sides of its SSH link. Changes to networking lifecycle require the repository's independent HIGH_ASSURANCE review before merge.
+- `simple_connect.py`: standard-library manager, CLI, SSH, lifecycle, systemd and nftables.
+- `install.sh`: SHA256-pinned HTTPS bootstrap.
+- `scripts/build-mirror-bundle.sh`: exact four-file mirror staging directory.
+- `scripts/build-release-assets.py`: source contract verification and deterministic ZIP/sidecar.
+- `scripts/verify.py`: common scoped validation entry point.
+- `tests/`: hermetic regressions and disposable role-PTY fixtures, not production network acceptance.
 
 ## Validation scope
 
-When `simple_connect.py` changes, update `readonly MANAGER_SHA256` in `install.sh` in the same candidate. The pinned wheel digest must match the actual official distribution; never silently swap or repack it.
-
-The required PR check `source-and-mirror` uses the actual GitHub merge commit's first-parent diff. It runs only the affected groups:
+Update `readonly MANAGER_SHA256` in `install.sh` in the same candidate whenever Manager bytes change. Preserve the verified upstream sshuttle 2.0.0 wheel, digest and LGPL-2.1 license.
 
 | Change | Validation |
 | --- | --- |
-| README, AGENTS, Markdown in docs, repository metadata | No tests, syntax checks or builds |
-| Python comments/formatting in Manager, with identical AST and interpreter | Syntax and package integrity only; no runtime tests |
-| Literal text in existing menu option/group calls, unchanged behavior | One menu layout regression (all roles, 40/80 columns), syntax and package integrity |
-| Manager behavior | Runtime/CLI/SSH/PTY regression and actual package verification |
-| Installer only | Bash syntax, installer wiring/pins and actual package verification; a manager hash-only update needs no installer behavior retest |
+| README, AGENTS, Markdown docs and non-runtime repository metadata | No tests, syntax checks or builds |
+| AST/interpreter/mode-identical Manager comments/formatting | Syntax and source pins only |
+| Literal text in existing menu rendering calls, unchanged behavior | One layout regression (roles, 40/80 columns), syntax and source pins |
+| Manager behavior | Coupled runtime/CLI/SSH/PTY tests and actual package |
+| Installer | Syntax, wiring/pins and actual package; hash-only or leading header comments use source checks without functional tests/build |
 | Mirror or ZIP builder | Affected packaging tests, syntax and actual package; mirror rejection/rebuild only for mirror changes |
-| Existing test modules / role PTY fixture only | Affected test modules |
-| Manual release workflow only | Actual package verification |
-| PR CI selector/workflow, shared/unknown paths or deleted tests | Full validation to avoid missing a dependency |
+| Existing test modules / role PTY fixture | Affected modules |
+| AST-identical Python tools/tests or proven Mirror Builder header comments | Syntax only |
+| Manual release workflow only | Actual package |
+| PR CI selector/workflow, shared/unknown paths or deleted tests | Full validation |
 
-Mixed changes combine their checks without running a selected test twice. The manager is one shared Python module; behavioral changes remain coupled. The content classifier is intentionally narrow: it compares committed ASTs and file modes, preserves the interpreter, and recognizes only literal display text in direct menu rendering calls. Changes to dispatch, prompts, statuses, role conditions, tone, parameters or dynamic labels take the ordinary runtime path. Menu text still needs a cheap layout check because labels can overflow narrow terminals or obscure role/public-key distinctions. Changes to the rendering functions' behavior must retain full validation; the text-only path assumes those functions remain presentation-only. Exact installer/manager and wheel pins and package checks remain mandatory when executable source bytes change. Documentation-only PRs still receive the lightweight required status because GitHub branch protection uses a fixed check name. No automatic duplicate push run follows a normal PR merge. If target drift or an exceptional direct update invalidates the relevant PR evidence, run the affected/full checks on the new checkout rather than reusing stale results.
+Mixed scopes are deduplicated. The Manager remains coupled. The narrow content classifier proves AST/interpreter/mode equivalence or changes to literal menu rendering text without changing dispatch, conditions or tone. Status/error messages, prompts, dynamic labels and ambiguous shell changes retain ordinary affected validation. Source-only checks verify version metadata and matching manager/wheel pins; they reuse unchanged wheel/build evidence, not a new artifact. Full builds verify actual wheel/license, checksums and archive. PR checks upload no artifacts.
 
-Local commands (committed branch changes from the common ancestor of the supplied base, or explicit full validation):
+The existing required `source-and-mirror` status still runs for documentation-only PRs. CI prints the exact merge base and result tree. Before integration compare current effective merge inputs to that evidence; reuse it when relevant inputs match and rerun affected checks when drift invalidates it. Protection is not in strict up-to-date mode: a green status alone does not prove a newer merge result. Normal merges do not duplicate PR validation; exceptional direct updates require their own affected validation.
+
+Local development (includes dirty and new non-ignored Working Tree files):
 
 ```bash
 python3 scripts/verify.py --base origin/main
 python3 scripts/verify.py --full
-git diff --check
+python3 -m unittest discover -s tests -p 'test_host_keys.py'
 ```
 
-The local base mode is not a substitute for hosted merge-result validation and does not classify uncommitted changes. Keep independent test modules in the normal unittest discovery layout; shared helpers use their own files so changes can select their consumers. Run a single test module directly when developing it, e.g. `python3 -m unittest discover -s tests -p 'test_host_keys.py'`. Do not execute the privileged installer or real network lifecycle for changes unrelated to those behaviors; the existing isolated-host and independent review requirements still apply to privileged network changes.
+Local scope uses the common ancestor; hosted CI validates the actual merge result. Keep tests in standard unittest discovery layout and separate shared helpers for explicit consumer selection. Successful suite output is summarized; failure diagnostics are retained. Use disposable fixtures instead of touching live networking for unrelated changes.
 
-## Build a candidate distribution
+## Build and stage distribution
 
 ```bash
-bash scripts/build-mirror-bundle.sh
-python3 scripts/build-release-assets.py
-(cd dist && sha256sum -c simple-connect-mirror.zip.sha256)
+python3 scripts/verify.py --release
 ```
 
-Expect an exact, flat four-file directory `dist/simple-connect-mirror/`, plus `dist/simple-connect-mirror.zip` and `dist/simple-connect-mirror.zip.sha256`. The builders verify manager/installer pins, original wheel license, exact contents and ZIP consistency; packaging regressions verify reproducibility. The `dist/` output directory is ignored by Git and must remain inside the checkout, never a symlink to an active web root. CI artifacts are **temporary**, not publicly available release downloads. Use the **Manual verification and release assets** workflow with `scope=release` on the exact intended commit to build and upload the two staging artifacts; `scope=full` runs full validation without uploading artifacts. Neither mode publishes a release or changes the mirror. The manual job has a distinct check name and cannot substitute for the required PR status.
+Expect `dist/simple-connect-mirror/` (exact four files), `dist/simple-connect-mirror.zip` and `dist/simple-connect-mirror.zip.sha256`. Keep output checkout-local, never symlinked into a live web root. The **Manual verification and release assets** workflow on the intended commit uses `scope=release` to upload two temporary staging artifacts or `scope=full` to validate without uploads. Neither publishes a release or updates the mirror. Its job name is separate from the required PR status.
 
-To publish, verify the final Git commit and version, compare the release tag to that exact commit, upload the two verified release assets and check a fresh public download plus its checksum. Use a descriptive versioned GitHub release title; do not call a tag/release Stable merely because source tests passed. Owner production/release approval and applicable real-host acceptance are separate gates. Set `prerelease=false` only for an approved Stable release.
+For an authorized release, match manager VERSION and final tag/commit, upload verified ZIP and checksum, then verify a fresh public download and checksum. Stable classification is an explicit Owner decision, not inferred from source tests; field rollout/acceptance is separate. The owner HTTPS mirror requires separate authorized authenticated upload of the exact four files and public HTTPS verification; GitHub release publication does not deploy it.
 
-The owner HTTPS mirror is a **separate** delivery target: it requires the website administrator's authenticated upload of the exact four files and public HTTPS verification. Never pretend that publishing GitHub assets also updates `helpe.ir`.
+## Authoritative evidence
 
-## Release and field evidence
-
-Use canonical GitHub objects rather than maintaining historical test narratives in the README:
-
-- [Issue #2 — field/release acceptance and unresolved work](https://github.com/AChWorks/simple-connect/issues/2)
+- [Issue #2 — unresolved field/mirror acceptance](https://github.com/AChWorks/simple-connect/issues/2)
 - [GitHub Releases](https://github.com/AChWorks/simple-connect/releases)
 - [GitHub Actions](https://github.com/AChWorks/simple-connect/actions)
 
-The source review establishes code-level assurance; a field test proves only the installed bytes, environment and actions actually observed. Do not treat a namespace test as a full guest reboot or a software version label as proof of deployment.
+Source review is code-level assurance. Field evidence is specific to installed bytes, environment and observed actions; an isolated test is not a physical-host acceptance result.

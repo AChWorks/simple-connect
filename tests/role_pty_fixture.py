@@ -11,8 +11,10 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -42,11 +44,14 @@ def main() -> int:
     root = Path(os.environ["SC_PTY_FIXTURE_ROOT"]).resolve()
     role = os.environ["SC_PTY_FIXTURE_ROLE"]
     variant = os.environ.get("SC_PTY_FIXTURE_VARIANT", "ed")
-    if role not in ("server", "client") or variant not in ("ed", "ec", "rsa", "none"):
+    if role not in ("server", "client", "uninstalled") or variant not in ("ed", "ec", "rsa", "none"):
         raise RuntimeError("Unrecognized disposable fixture scenario")
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     seed = os.environ.get("SC_PTY_FIXTURE_KEYS")
-    if seed:
+    if role == "uninstalled":
+        (root / "hosts").mkdir(mode=0o700)
+        (root / "client").mkdir(mode=0o700)
+    elif seed:
         # Copy into session-private paths; permission and deletion scenarios
         # must not mutate the seed or any other session's files.
         for directory in ("hosts", "client"):
@@ -54,18 +59,20 @@ def main() -> int:
     else:
         prepare_keys(root)
     hosts, client = root / "hosts", root / "client"
-    hostpaths = {kind: hosts / f"ssh_host_{kind}_key" for kind in ("ed", "ec", "rsa")}
+    hostpaths = ({kind: hosts / f"ssh_host_{kind}_key" for kind in ("ed", "ec", "rsa")}
+                 if role != "uninstalled" else {})
     client_key = client / "existing"
     dedicated = client / ".ssh" / "simple_connect_ed25519"
     # Simulate an unsafe or absent preferred host key without touching sshd.
-    if variant in ("ec", "rsa", "none"):
+    if hostpaths and variant in ("ec", "rsa", "none"):
         hostpaths["ed"].chmod(0o644)
-    if variant in ("rsa", "none"):
+    if hostpaths and variant in ("rsa", "none"):
         hostpaths["ec"].chmod(0o644)
-    if variant == "none":
+    if hostpaths and variant == "none":
         hostpaths["rsa"].unlink()  # Public half deliberately remains.
 
-    selected = {"ed": "ed", "ec": "ec", "rsa": "rsa"}.get(variant)
+    selected = ({"ed": "ed", "ec": "ec", "rsa": "rsa"}.get(variant)
+                if hostpaths else None)
     def key_identity(path: Path) -> tuple[str, str, str]:
         kind, blob, *_ = Path(str(path) + ".pub").read_text().split()
         return kind, blob, sc.host_key_fingerprint(kind, blob)
@@ -115,7 +122,17 @@ def main() -> int:
             return subprocess.CompletedProcess(argv, 0, json.dumps(addresses), "")
         raise AssertionError(f"Blocked unexpected direct subprocess in PTY fixture: {argv}")
 
+    original_lstat = os.lstat
+
+    def fixture_lstat(path, *args, **kwargs):
+        # The fixture simulates sshd -T below; do not depend on whether
+        # openssh-server happens to be installed on the runner.
+        if os.fspath(path) == "/usr/sbin/sshd":
+            return SimpleNamespace(st_mode=stat.S_IFREG | 0o755, st_uid=0)
+        return original_lstat(path, *args, **kwargs)
+
     patches = [
+        patch.object(sc.os, "lstat", side_effect=fixture_lstat),
         patch.object(sc, "ETC", root / "etc"),
         patch.object(sc, "CONF", root / "etc" / "config.json"),
         patch.object(sc, "KNOWN_HOSTS", root / "etc" / "known_hosts"),
@@ -129,6 +146,7 @@ def main() -> int:
         patch.object(sc, "KEY_PATH", dedicated),
         patch.object(sc, "APP", root / "bin" / "simple_connect.py"),
         patch.object(sc, "COMMAND", root / "bin" / "simple-connect"),
+        patch.object(sc, "PKG", root / "sshuttle"),
         patch.object(sc, "require_root"),
         patch.object(sc, "install_requirements"),
         patch.object(sc, "install_entrypoint"),
@@ -145,11 +163,13 @@ def main() -> int:
         for change in patches:
             stack.enter_context(change)
         (root / "units").mkdir()
-        sc.setup(role, "https://example.invalid/never-fetched")
+        if role != "uninstalled":
+            sc.setup(role, "https://example.invalid/never-fetched")
         print("PTY_FIXTURE_READY")
-        print(f"PTY_FIXTURE_KEY={client_key}")
-        print(f"PTY_FIXTURE_DEDICATED={dedicated}")
-        print("PTY_FIXTURE_FP=" + (identities[selected][2] if selected else "NONE"))
+        if role != "uninstalled":
+            print(f"PTY_FIXTURE_KEY={client_key}")
+            print(f"PTY_FIXTURE_DEDICATED={dedicated}")
+            print("PTY_FIXTURE_FP=" + (identities[selected][2] if selected else "NONE"))
         sys.stdout.flush()
         return sc.main()
 

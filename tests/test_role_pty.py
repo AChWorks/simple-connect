@@ -1,4 +1,4 @@
-"""Real 40/80-column PTY acceptance for disposable installed SERVER/CLIENT roles.
+"""Real PTY acceptance for disposable uninstalled, SERVER and CLIENT roles.
 
 The child invokes the real role setup, menu, SSH key selection and configure
 flow against isolated filesystem paths. External SSH/systemd/apt/nft operations
@@ -23,7 +23,6 @@ from role_pty_fixture import prepare_keys
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests" / "role_pty_fixture.py"
-MANAGER = ROOT / "simple_connect.py"
 
 
 class Session:
@@ -94,7 +93,7 @@ class Session:
             if self.proc.poll() is not None and not ready:
                 break
         raise AssertionError(
-            f"Installed {self.width}-col PTY missed {needle!r}, "
+            f"{self.width}-col PTY missed {needle!r}, "
             f"process={self.proc.poll()}, recent={self.transcript[-3000:]!r}")
 
     def choose(self, option: str, until: str = "Press Enter to return to the menu") -> str:
@@ -126,6 +125,25 @@ class InstalledRolePTYTests(unittest.TestCase):
         cls.addClassCleanup(seed.cleanup)
         cls.seed = Path(seed.name)
         prepare_keys(cls.seed)
+
+    def test_narrow_dumb_terminal_full_menu_and_navigation(self):
+        with Session("uninstalled", "none", 40, seed=self.seed) as session:
+            main = session.expect("Choose:")
+            self.assertIn("SIMPLE CONNECT", main)
+            self.assertIn("NOT INSTALLED", main)
+            self.assertNotIn("\x1b[", main)
+            numbers = [int(value) for value in re.findall(r"(?m)^\s*(\d+)\)", main)]
+            self.assertEqual(numbers, list(range(1, 13)) + [0])
+            self.assertTrue(all(len(line) <= 39 for line in main.splitlines()))
+            self.assertIn("Invalid option", session.choose("abc"))
+            session.back_to_menu()
+            access = session.choose("11", "Choose:")
+            self.assertIn("SSH ACCESS", access)
+            self.assertEqual([int(value) for value in re.findall(r"(?m)^\s*(\d+)\)", access)],
+                             [1, 2, 3, 4, 0])
+            self.assertIn("MAIN MENU", session.choose("0", "Choose:"))
+            self.assertFalse((session.root / "etc" / "role").exists())
+            session.finish()
 
     def test_server_installed_setup_repeat_menu12_and_algorithm_fallback(self):
         for width in (40, 80):

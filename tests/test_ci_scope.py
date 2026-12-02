@@ -134,18 +134,25 @@ def menu():
             (source.replace(b'def menu():', b'def menu('), "runtime"),
         ):
             with self.subTest(kind=kind, replacement=replacement):
-                self.assertEqual(verify.classify_manager(source, replacement), kind)
+                self.assertEqual(verify.classify_python(source, replacement, menu_copy=True), kind)
         dynamic = source.replace(b'" (other role)"', b'dynamic_label()')
-        self.assertEqual(verify.classify_manager(dynamic, dynamic.replace(
-            b'"Setup SERVER"', b'"Install SERVER"')), "runtime")
+        self.assertEqual(verify.classify_python(dynamic, dynamic.replace(
+            b'"Setup SERVER"', b'"Install SERVER"'), menu_copy=True), "runtime")
 
         paths = {"simple_connect.py", "install.sh"}
         self.assertEqual(verify.select(paths, TESTS, manager_change="formatting",
                                        installer_pin_only=True),
-                         verify.Plan(syntax=paths, package=True))
+                         verify.Plan(syntax=paths, source_check=True))
         menu = verify.select(paths, TESTS, manager_change="menu-copy", installer_pin_only=True)
         self.assertEqual(verify.selected_names(menu), [verify.MENU_LAYOUT])
-        self.assertTrue(menu.package)
+        self.assertTrue(menu.source_check)
+        self.assertFalse(menu.package)
+        self.assertEqual(verify.select({"install.sh"}, TESTS, installer_pin_only=True),
+                         verify.Plan(syntax={"install.sh"}, source_check=True))
+        mixed = verify.select(paths | {verify.RELEASE}, TESTS, manager_change="menu-copy",
+                              installer_pin_only=True)
+        self.assertTrue(mixed.package)
+        self.assertFalse(mixed.source_check)
         menu.tests.add("test_host_keys.py")
         self.assertEqual(verify.selected_names(menu), ["test_host_keys"])
 
@@ -156,6 +163,31 @@ def menu():
         self.assertFalse(verify.pin_only(before, after.replace(b"echo hi", b"echo bye")))
         self.assertFalse(verify.pin_only(before, after.replace(b"b" * 64, b"bad")))
         self.assertFalse(verify.pin_only(before + before, after + after))
+
+    def test_nonfunctional_tool_and_test_changes_avoid_regression_runs(self):
+        paths = {"scripts/verify.py", verify.RELEASE, "tests/test_cli.py", verify.MIRROR}
+        result = verify.select(paths, TESTS, formatting=frozenset(paths))
+        self.assertEqual(result, verify.Plan(syntax=paths))
+        # Formatting classification is AST-based, not a broad string filter.
+        before = b"def test_example():\n    assert True\n"
+        self.assertEqual(verify.classify_python(before, before + b"# explanation\n"), "formatting")
+        self.assertEqual(verify.classify_python(before, before.replace(b"True", b"False")), "runtime")
+        shell = b"#!/usr/bin/env bash\n# old header\nprintf '%s' '# literal'\n"
+        updated = shell.replace(b"old header", b"new header")
+        self.assertEqual(verify.without_shell_header(shell), verify.without_shell_header(updated))
+        changed = shell.replace(b"# literal", b"# different literal")
+        self.assertNotEqual(verify.without_shell_header(shell), verify.without_shell_header(changed))
+        heredoc = b"#!/usr/bin/env bash\ncat <<EOF\n# content\nEOF\n"
+        self.assertNotEqual(verify.without_shell_header(heredoc),
+                            verify.without_shell_header(heredoc.replace(b"content", b"changed")))
+        self.assertNotEqual(verify.without_shell_header(shell),
+                            verify.without_shell_header(shell.replace(b"env bash", b"env sh")))
+        # A bare CR is not a shell line terminator. It must not cause an
+        # executable line to disappear from the comparison.
+        cr = b"#!/usr/bin/env bash\n# old\recho changed\necho stable\n"
+        lf = cr.replace(b"\r", b"\n")
+        self.assertNotEqual(verify.without_shell_header(cr), verify.without_shell_header(lf))
+
 
     def test_nested_packages_are_in_runtime_inventory_and_full_discovery(self):
         with TemporaryDirectory() as directory:
@@ -198,7 +230,8 @@ def menu():
             git("commit", "-qam", "menu copy")
             plan = verify.plan_for_base(base, TESTS, root)
             self.assertEqual(verify.selected_names(plan), [verify.MENU_LAYOUT])
-            self.assertTrue(plan.package)
+            self.assertTrue(plan.source_check)
+            self.assertFalse(plan.package)
             git("switch", "-q", "main")
             (root / "unrelated.py").write_text("pass\n")
             git("add", ".")
@@ -210,3 +243,33 @@ def menu():
             git("commit", "-qm", "executable mode change")
             self.assertIsNone(verify.regular_blob_pair(base, "simple_connect.py", root))
             self.assertIn("test_manager.py", verify.plan_for_base(base, TESTS, root).tests)
+
+    def test_working_tree_selection_includes_dirty_and_untracked_files(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=root, text=True).strip()
+            git("init", "-q", "-b", "main")
+            git("config", "user.name", "CI scope fixture")
+            git("config", "user.email", "fixture@example.invalid")
+            (root / "README.md").write_text("before\n")
+            (root / "simple_connect.py").write_text("VALUE = True\n")
+            (root / ".gitignore").write_text("dist/\n")
+            git("add", ".")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            (root / "README.md").write_text("after\n")
+            (root / "simple_connect.py").write_text("VALUE = True\n# comment\n")
+            (root / "dist").mkdir()
+            (root / "dist" / "generated.py").write_text("ignored\n")
+            self.assertEqual(verify.changed_paths(base, root=root), set())
+            self.assertEqual(verify.changed_paths(base, head=None, root=root),
+                             {"README.md", "simple_connect.py"})
+            self.assertEqual(verify.plan_for_base(base, TESTS, root, working_tree=True),
+                             verify.Plan(syntax={"simple_connect.py"}, source_check=True))
+            (root / "simple_connect.py").write_text("VALUE = False\n")
+            self.assertIn("test_manager.py", verify.plan_for_base(
+                base, TESTS, root, working_tree=True).tests)
+            (root / "unknown.py").write_text("pass\n")
+            self.assertEqual(verify.plan_for_base(base, TESTS, root, working_tree=True),
+                             verify.full_plan(TESTS))

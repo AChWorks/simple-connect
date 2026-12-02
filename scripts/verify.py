@@ -6,7 +6,9 @@ import argparse
 import ast
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
+import os
 import re
+import stat
 import subprocess
 import sys
 
@@ -31,6 +33,7 @@ class Plan:
     mirror_regression: bool = False
     cases: set[str] = field(default_factory=set)
     discover: bool = False
+    source_check: bool = False
 
 
 def full_plan(tests: set[str]) -> Plan:
@@ -39,26 +42,33 @@ def full_plan(tests: set[str]) -> Plan:
 
 
 def select(paths: set[str], tests: set[str], *, manager_change: str = "runtime",
-           installer_pin_only: bool = False) -> Plan:
+           installer_pin_only: bool = False, formatting: frozenset[str] = frozenset()) -> Plan:
     plan = Plan()
     for path in paths:
         name = path.removeprefix("tests/")
         if path in METADATA or (path.startswith("docs/") and path.endswith(".md")):
             continue
-        if path == MANAGER:
+        if path in formatting:
+            plan.syntax.add(path)
+        elif path == MANAGER:
             # Runtime is deliberately a single coupled module; its relevant
             # CLI, identity, manager and PTY regressions share that module.
             if manager_change == "menu-copy":
                 plan.cases.add(MENU_LAYOUT)
-            elif manager_change != "formatting":
+                plan.source_check = True
+            elif manager_change == "formatting":
+                plan.source_check = True
+            else:
                 plan.tests.update(tests - set(PACKAGING_TESTS.values()) - {SCOPE_TEST})
+                plan.package = True
             plan.syntax.add(MANAGER)
-            plan.package = True
         elif path == INSTALLER:
-            if not installer_pin_only:
+            if installer_pin_only:
+                plan.source_check = True
+            else:
                 plan.tests.add("test_bootstrap.py")
+                plan.package = True
             plan.syntax.add(INSTALLER)
-            plan.package = True
         elif path == ".github/workflows/manual.yml":
             # Staging workflow changes are not runtime changes; verify its
             # real output inputs without rerunning the unrelated test suite.
@@ -76,6 +86,8 @@ def select(paths: set[str], tests: set[str], *, manager_change: str = "runtime",
             # Unclassified paths, deleted tests, shared fixtures and CI
             # infrastructure can affect any group. Never silently skip them.
             return full_plan(tests)
+    # A full package build already includes the source contract check.
+    plan.source_check &= not plan.package
     return plan
 
 
@@ -121,7 +133,7 @@ def without_menu_copy(tree: ast.Module) -> str:
     return ast.dump(tree)
 
 
-def classify_manager(before: bytes, after: bytes) -> str:
+def classify_python(before: bytes, after: bytes, *, menu_copy: bool = False) -> str:
     # The executable's interpreter is part of the runtime contract even
     # though Python's AST treats the shebang as a comment.
     def shebang(data: bytes) -> bytes:
@@ -135,7 +147,7 @@ def classify_manager(before: bytes, after: bytes) -> str:
         return "runtime"
     if ast.dump(old) == ast.dump(new):
         return "formatting"
-    if without_menu_copy(old) == without_menu_copy(new):
+    if menu_copy and without_menu_copy(old) == without_menu_copy(new):
         return "menu-copy"
     return "runtime"
 
@@ -146,28 +158,80 @@ def pin_only(before: bytes, after: bytes) -> bool:
     return n_old == n_new == 1 and old == new
 
 
-def regular_blob_pair(base: str, path: str, root: Path) -> tuple[bytes, bytes] | None:
-    # A mode/type change, missing file or failed read cannot qualify for a
-    # reduced content-only check. Compare committed bytes, never execute them.
+def regular_blob_pair(base: str, path: str, root: Path,
+                      *, working_tree: bool = False) -> tuple[bytes, bytes] | None:
+    # Changed file types/modes, missing files and failed reads cannot qualify
+    # for reduced content-only checks. Never execute the compared inputs.
     def git(*args: str) -> bytes:
         return subprocess.check_output(["git", *args], cwd=root)
     try:
         old = git("ls-tree", base, "--", path).split()
-        new = git("ls-tree", "HEAD", "--", path).split()
-        if len(old) < 4 or len(new) < 4 or old[0] != new[0] or old[0] not in {b"100644", b"100755"}:
+        if len(old) < 4 or old[0] not in {b"100644", b"100755"}:
             return None
-        return git("show", f"{base}:{path}"), git("show", f"HEAD:{path}")
-    except subprocess.CalledProcessError:
+        if working_tree:
+            target = root / path
+            mode = target.lstat().st_mode
+            if not stat.S_ISREG(mode):
+                return None
+            expected_mode = b"100755" if mode & stat.S_IXUSR else b"100644"
+            if old[0] != expected_mode:
+                return None
+            after = target.read_bytes()
+        else:
+            new = git("ls-tree", "HEAD", "--", path).split()
+            if len(new) < 4 or old[0] != new[0]:
+                return None
+            after = git("show", f"HEAD:{path}")
+        return git("show", f"{base}:{path}"), after
+    except (OSError, subprocess.CalledProcessError):
         return None
 
 
-def plan_for_base(base: str, tests: set[str], root: Path = ROOT) -> Plan:
-    paths = changed_paths(base, root=root)
-    manager = regular_blob_pair(base, MANAGER, root) if MANAGER in paths else None
-    installer = regular_blob_pair(base, INSTALLER, root) if INSTALLER in paths else None
-    return select(paths, tests,
-                  manager_change=classify_manager(*manager) if manager else "runtime",
-                  installer_pin_only=bool(installer and pin_only(*installer)))
+def without_shell_header(data: bytes) -> bytes:
+    """Ignore only leading comments/blank lines after an unchanged shebang.
+
+    Do not try to recognize arbitrary shell comments: heredocs, continuations
+    and quoted multiline data can make a line starting with # executable data.
+    """
+    # Bash uses LF, not Python's broader splitlines() separators. A
+    # carriage return or other control byte must never disappear here.
+    lines = data.split(b"\n")
+    if not lines[0].startswith(b"#!"):
+        return data
+    start = 1
+    for line in lines[1:]:
+        if (not re.fullmatch(rb"[ \t]*(?:#[^\r\n]*)?", line)
+                or line.rstrip(b" \t").endswith(b"\\")):
+            break
+        start += 1
+    return b"\n".join([lines[0], *lines[start:]])
+
+
+def plan_for_base(base: str, tests: set[str], root: Path = ROOT,
+                  *, working_tree: bool = False) -> Plan:
+    paths = changed_paths(base, head=None if working_tree else "HEAD", root=root)
+    python_paths = {MANAGER, RELEASE, "scripts/verify.py", "tests/role_pty_fixture.py"}
+    python_paths.update(f"tests/{name}" for name in tests)
+    formatting = set()
+    manager_change = "runtime"
+    installer_pin_only = False
+    for path in paths & (python_paths | {INSTALLER, MIRROR}):
+        pair = regular_blob_pair(base, path, root, working_tree=working_tree)
+        if pair is None:
+            continue
+        if path == MANAGER:
+            manager_change = classify_python(*pair, menu_copy=True)
+        elif path in python_paths:
+            if classify_python(*pair) == "formatting":
+                formatting.add(path)
+        else:
+            before, after = map(without_shell_header, pair)
+            if path == INSTALLER:
+                installer_pin_only = pin_only(before, after)
+            elif before == after:
+                formatting.add(path)
+    return select(paths, tests, manager_change=manager_change,
+                  installer_pin_only=installer_pin_only, formatting=frozenset(formatting))
 
 
 def selected_names(plan: Plan) -> list[str]:
@@ -186,10 +250,15 @@ def test_inventory(root: Path = TESTS) -> set[str]:
                                    and root in parent.parents)}
 
 
-def changed_paths(base: str, head: str = "HEAD", root: Path = ROOT) -> set[str]:
-    raw = subprocess.check_output(
-        ["git", "diff", "--name-only", "--no-renames", "-z", base, head, "--"], cwd=root
-    )
+def changed_paths(base: str, head: str | None = "HEAD", root: Path = ROOT) -> set[str]:
+    args = ["git", "diff", "--name-only", "--no-renames", "-z", base]
+    if head is not None:
+        args.append(head)
+    raw = subprocess.check_output([*args, "--"], cwd=root)
+    if head is None:
+        # Local validation includes uncommitted and new non-ignored files.
+        raw += subprocess.check_output(
+            ["git", "ls-files", "--others", "--exclude-standard", "-z"], cwd=root)
     return {path.decode("utf-8", errors="surrogateescape") for path in raw.split(b"\0") if path}
 
 
@@ -216,7 +285,8 @@ def local_base(base: str, root: Path = ROOT) -> str:
 
 def run(*args: str, cwd: Path = ROOT) -> None:
     print("+", *args, flush=True)
-    subprocess.run(args, cwd=cwd, check=True)
+    subprocess.run(args, cwd=cwd, check=True,
+                   env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
 
 
 def verify_package(mirror_regression: bool) -> None:
@@ -259,7 +329,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--pr", action="store_true", help="select from the checked-out PR merge commit")
-    mode.add_argument("--base", help="select committed branch changes from the merge base to HEAD")
+    mode.add_argument("--base", help="select local changes (including uncommitted files) from the merge base")
     mode.add_argument("--full", action="store_true", help="run all checks")
     mode.add_argument("--release", action="store_true", help="build and verify release assets only")
     args = parser.parse_args()
@@ -268,27 +338,44 @@ def main() -> None:
         plan = full_plan(tests)
     elif args.release:
         plan = Plan(package=True)
+    elif args.pr:
+        base = pr_base()
+        tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], cwd=ROOT,
+                                       text=True).strip()
+        print(f"PR merge result: base={base} tree={tree}", flush=True)
+        plan = plan_for_base(base, tests)
     else:
-        plan = plan_for_base(pr_base() if args.pr else local_base(args.base), tests)
+        base = local_base(args.base)
+        print(f"Local working tree (not committed evidence): base={base}", flush=True)
+        plan = plan_for_base(base, tests, working_tree=True)
     print(f"Validation scope: tests={sorted(plan.tests)}, syntax={sorted(plan.syntax)}, "
           f"cases={sorted(plan.cases)}, discover={plan.discover}, "
-          f"package={plan.package}, mirror_regression={plan.mirror_regression}", flush=True)
-    if not (plan.tests or plan.cases or plan.discover or plan.syntax or plan.package):
+          f"source_check={plan.source_check}, package={plan.package}, "
+          f"mirror_regression={plan.mirror_regression}", flush=True)
+    if not (plan.tests or plan.cases or plan.discover or plan.syntax or plan.package or plan.source_check):
         print("Documentation/metadata only (or no effective change); no tests or artifacts needed.")
         return
     for path in sorted(plan.syntax):
         if path.endswith(".py"):
-            run(sys.executable, "-m", "py_compile", path)
+            print(f"+ compile {path}", flush=True)
+            data = (ROOT / path).read_bytes()
+            if path == MANAGER:
+                # Cheap grammar check for the existing supported Python
+                # floor; the hosted runtime test is still on its actual version.
+                ast.parse(data, filename=path, feature_version=(3, 10))
+            compile(data, path, "exec", dont_inherit=True)
         elif path.endswith(".sh"):
             run("bash", "-n", path)
     if plan.discover:
         # Preserve canonical unittest discovery, including package subtrees.
-        run(sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v")
+        run(sys.executable, "-m", "unittest", "discover", "-s", "tests", "-q", "-b")
     elif plan.tests or plan.cases:
         # A selected whole module supersedes individual cases in that module.
-        run(sys.executable, "-m", "unittest", "-v", *selected_names(plan), cwd=TESTS)
+        run(sys.executable, "-m", "unittest", "-q", "-b", *selected_names(plan), cwd=TESTS)
     if plan.package:
         verify_package(plan.mirror_regression)
+    elif plan.source_check:
+        run(sys.executable, RELEASE, "--check-source")
 
 
 if __name__ == "__main__":

@@ -106,6 +106,25 @@ class ReleaseAssetsTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             RELEASE.verify_inputs()
 
+    def test_source_only_checks_reuse_contract_without_distribution(self):
+        # The source-only path must never touch the staged wheel or dist.
+        with patch.object(RELEASE, "verify_output_parent", side_effect=AssertionError("build access")):
+            RELEASE.verify_source_contract(RELEASE.checkout_sources())
+            self.assertFalse(self.archive.exists())
+            self.stage(manager_pin="0" * 64)
+            with self.assertRaisesRegex(SystemExit, "Bootstrap manager pin mismatch"):
+                RELEASE.verify_source_contract(RELEASE.checkout_sources())
+            self.stage(version="0.1.0-dev")
+            with self.assertRaisesRegex(SystemExit, "Development version"):
+                RELEASE.verify_source_contract(RELEASE.checkout_sources())
+            self.stage()
+            bootstrap = self.root / "install.sh"
+            content = bootstrap.read_text()
+            bootstrap.write_text(content.split("readonly WHEEL_SHA256=")[0]
+                                 + 'readonly WHEEL_SHA256="' + "0" * 64 + '"\n')
+            with self.assertRaisesRegex(SystemExit, "Bootstrap wheel pin mismatch"):
+                RELEASE.verify_source_contract(RELEASE.checkout_sources())
+
     def test_rejects_tampered_payload(self):
         with (self.mirror / "simple_connect.py").open("ab") as handle:
             handle.write(b"unverified")
