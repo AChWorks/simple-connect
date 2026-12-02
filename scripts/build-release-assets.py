@@ -2,6 +2,7 @@
 """Create reproducible, separately checksummed release files from the four-file mirror."""
 from __future__ import annotations
 
+import argparse
 import hashlib
 import os
 from pathlib import Path
@@ -36,6 +37,38 @@ def pinned(source: str, name: str) -> str:
     value = re.search(rf'^{re.escape(name)}\s*=\s*"([a-f0-9]{{64}})"$', source, re.M)
     require(value is not None, f"Missing or invalid {name} pin.")
     return value.group(1)
+
+
+def checkout_sources() -> dict[str, bytes]:
+    files = {}
+    for name in ("install.sh", "simple_connect.py"):
+        source = ROOT / name
+        require(source.is_file() and not source.is_symlink(), f"Unsafe checkout source: {name}")
+        files[name] = source.read_bytes()
+    return files
+
+
+def verify_source_contract(files: dict[str, bytes], wheel_digest: str | None = None) -> None:
+    """Check source metadata and pins without requiring a staged distribution."""
+    manager = files["simple_connect.py"].decode("utf-8")
+    bootstrap = files["install.sh"].decode("utf-8")
+    version = re.search(r'^VERSION = "([^"\n]+)"$', manager, re.M)
+    require(version is not None, "Missing manager version.")
+    require(not version.group(1).endswith("-dev"), "Development version cannot be a release asset.")
+    require(
+        pinned(bootstrap, "readonly MANAGER_SHA256") == sha256(files["simple_connect.py"]),
+        "Bootstrap manager pin mismatch.",
+    )
+    manager_wheel = pinned(manager, "WHEEL_SHA256")
+    if wheel_digest is None:
+        # Scoped source-only validation reuses the unchanged wheel/build
+        # evidence. Full packaging passes the actual staged wheel digest.
+        wheel_digest = manager_wheel
+    require(
+        pinned(bootstrap, "readonly WHEEL_SHA256") == wheel_digest,
+        "Bootstrap wheel pin mismatch.",
+    )
+    require(manager_wheel == wheel_digest, "Manager wheel pin mismatch.")
 
 
 def verify_output_parent() -> None:
@@ -76,28 +109,9 @@ def verify_inputs() -> dict[str, bytes]:
 
     # A stale but internally valid staged bundle must not be released from
     # a different checkout. The mirror builder supplies the matching bytes.
-    for name in ("install.sh", "simple_connect.py"):
-        source = ROOT / name
-        require(source.is_file() and not source.is_symlink(), f"Unsafe checkout source: {name}")
-        require(files[name] == source.read_bytes(), f"Staged {name} differs from checked-out source.")
-
-    manager = files["simple_connect.py"].decode("utf-8")
-    bootstrap = files["install.sh"].decode("utf-8")
-    version = re.search(r'^VERSION = "([^"\n]+)"$', manager, re.M)
-    require(version is not None, "Missing manager version.")
-    require(not version.group(1).endswith("-dev"), "Development version cannot be a release asset.")
-    require(
-        pinned(bootstrap, "readonly MANAGER_SHA256") == checksums["simple_connect.py"],
-        "Bootstrap manager pin mismatch.",
-    )
-    require(
-        pinned(bootstrap, "readonly WHEEL_SHA256") == checksums["sshuttle-2.0.0-py3-none-any.whl"],
-        "Bootstrap wheel pin mismatch.",
-    )
-    require(
-        pinned(manager, "WHEEL_SHA256") == checksums["sshuttle-2.0.0-py3-none-any.whl"],
-        "Manager wheel pin mismatch.",
-    )
+    for name, source in checkout_sources().items():
+        require(files[name] == source, f"Staged {name} differs from checked-out source.")
+    verify_source_contract(files, checksums["sshuttle-2.0.0-py3-none-any.whl"])
 
     with ZipFile(MIRROR / "sshuttle-2.0.0-py3-none-any.whl") as wheel:
         require(
@@ -151,8 +165,19 @@ def build(files: dict[str, bytes]) -> str:
         tmp_hash.unlink(missing_ok=True)
 
 
-if __name__ == "__main__":
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check-source", action="store_true",
+                        help="verify checkout metadata/pins without a wheel or build")
+    if parser.parse_args().check_source:
+        verify_source_contract(checkout_sources())
+        print("[OK] Checkout source metadata and SHA256 pins.")
+        return
     files = verify_inputs()
     digest = build(files)
     print(f"[OK] {ARCHIVE.name} SHA256={digest}")
     print(f"[OK] {SIDECAR.name}")
+
+
+if __name__ == "__main__":
+    main()

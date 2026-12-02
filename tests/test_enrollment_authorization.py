@@ -1,4 +1,4 @@
-"""R2-N1: binding an operator's SSH enrollment consent to one verified host.
+"""Binding an operator's SSH enrollment consent to one verified host.
 
 All SSH calls are simulated; only disposable local ED25519 fixtures are created.
 """

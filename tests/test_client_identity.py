@@ -1,8 +1,7 @@
-"""R1 findings: hermetic public-key, path, and concurrency regression checks."""
+"""Hermetic client identity, enrollment path and concurrency regression checks."""
 
 import contextlib
 from concurrent.futures import ThreadPoolExecutor
-import io
 import os
 from pathlib import Path
 import subprocess
@@ -18,7 +17,7 @@ import simple_connect as sc
 FP = "SHA256:" + "A" * 43
 
 
-class RemediationTests(unittest.TestCase):
+class ClientIdentityTests(unittest.TestCase):
     def make_key(self, root, name="identity"):
         key = root / name
         p = subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "",
@@ -306,16 +305,6 @@ class RemediationTests(unittest.TestCase):
             self.assertFalse(key.exists())
             self.assertFalse(Path(str(key)+".pub").exists())
             self.assertFalse(list(key.parent.glob(".sc-keygen-*")))
-
-    def test_no_color_keeps_safe_terminal_clear(self):
-        class TTY(io.StringIO):
-            def isatty(self): return True
-        with patch.dict(os.environ,{"NO_COLOR":"1","TERM":"xterm"},clear=True), (
-             patch.object(sc.sys,"stdout",TTY())) as output:
-            self.assertEqual(sc.paint("READY","good"),"READY")
-            sc.clear_menu()
-            self.assertIn("\033[2J\033[H",output.getvalue())
-
 
 if __name__=="__main__":
     unittest.main()

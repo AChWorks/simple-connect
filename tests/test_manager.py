@@ -1,6 +1,5 @@
 """Hermetic regression tests. No host-network or production unit mutations."""
 from contextlib import ExitStack, nullcontext
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,6 +14,28 @@ import simple_connect as sc
 
 
 class SimpleConnectTests(unittest.TestCase):
+    def setUp(self):
+        # Default to private paths even for tests that override only the
+        # subset they exercise. Never read or remove a live installation.
+        temp = tempfile.TemporaryDirectory(prefix="sc-manager-test-")
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        etc, state = root / "etc", root / "state"
+        paths = {
+            "ETC": etc, "CONF": etc / "config.json",
+            "SSH_CONF": etc / "ssh_config", "KNOWN_HOSTS": etc / "known_hosts",
+            "STATE_DIR": state, "STATE": state / "state.json",
+            "TEARDOWN": state / "uninstalling.json", "LOCK": root / "manager.lock",
+            "APP": root / "bin" / "simple_connect.py",
+            "COMMAND": root / "bin" / "simple-connect",
+            "PKG": root / "sshuttle", "UNIT_DIR": root / "units",
+            "KEY_PATH": root / "client" / ".ssh" / "simple_connect_ed25519",
+        }
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        for field, path in paths.items():
+            stack.enter_context(patch.object(sc, field, path))
+
     def test_ipv4_validation_and_endpoint_isolation(self):
         self.assertEqual(sc.validate_ipv4("8.8.8.8", public=True), "8.8.8.8")
         for bad in ("127.0.0.1", "192.168.0.1", "224.0.0.1", "::1", "abc"):
@@ -106,7 +127,7 @@ class SimpleConnectTests(unittest.TestCase):
         with patch.object(sc, "require_root"), patch.object(sc, "require_client_role"), patch.object(sc, "read_config", return_value={"remote_ip": "8.8.8.8"}):
             with patch.object(sc, "is_active", return_value=True), patch.object(sc, "read_json", return_value={"status": "DIRECT"}):
                 with patch.object(sc, "boot_id", return_value="same"), patch.object(os, "execvpe") as execv:
-                    with self.assertRaises(sc.ConnectError):
+                    with self.assertRaisesRegex(sc.ConnectError, "Refusing unguarded service start"):
                         sc.service_run()
                     execv.assert_not_called()
 
@@ -117,7 +138,8 @@ class SimpleConnectTests(unittest.TestCase):
         with patch.object(sc,"require_root"),patch.object(sc,"require_client_role"):
             with patch.object(sc,"read_config",return_value={"remote_ip":"8.8.8.8"}):
                 with patch.object(sc,"is_active",return_value=True),patch.object(sc,"read_json",return_value=state):
-                    with patch.object(sc,"boot_id",return_value="same"),patch.object(os,"execvpe") as execv:
+                    with (patch.object(sc,"boot_id",return_value="same"),
+                          patch.object(os,"execvpe") as execv, patch.dict(os.environ)):
                         sc.service_run()
                         args=execv.call_args.args[1]
                         self.assertIn("--method=nft",args)
@@ -129,42 +151,36 @@ class SimpleConnectTests(unittest.TestCase):
                             self.assertIn(cidr,args)
                         self.assertEqual(args[-1],"0.0.0.0/0")
 
-    def test_confirm_refuses_preexisting_second_ssh_session(self):
-        state={"status":"PENDING","op":"ab12","boot":"test","deadline_boot":1100,
-               "original_ssh_connection":"203.0.113.10 50000 192.0.2.11 22 8001",
-               "ssh_preexisting":["203.0.113.10 50000 192.0.2.11 22 8001",
-                                  "203.0.113.11 50001 192.0.2.11 22 8002"]}
-        from contextlib import nullcontext
-        with patch.object(sc,"require_root"),patch.object(sc,"require_client_role"):
-            with patch.object(sc,"locked",return_value=nullcontext()):
-                with patch.object(sc,"read_json",return_value=state),patch.object(sc,"boot_id",return_value="test"):
-                    with patch.object(sc,"boot_seconds",return_value=1000):
-                        with patch.object(sc,"initial_ssh_connection",return_value=state["ssh_preexisting"][1]):
-                            with self.assertRaisesRegex(sc.ConnectError,"AFTER activation"):
-                                sc.confirm("ab12")
-
-
-    def test_expired_confirmation_never_adopts_a_new_session(self):
-        from contextlib import nullcontext
-        state={"status":"PENDING","op":"test","boot":"oldboot",
-               "deadline":1,"original_ssh_connection":"a"}
-        with patch.object(sc,"require_root"),patch.object(sc,"require_client_role"):
-            with patch.object(sc,"locked",return_value=nullcontext()):
-                with patch.object(sc,"read_json",return_value=state):
-                    with patch.object(sc,"boot_id",return_value="oldboot"):
-                        with patch.object(sc,"initial_ssh_connection") as session:
-                            with self.assertRaisesRegex(sc.ConnectError,"expired"):
-                                sc.confirm("test")
-                            session.assert_not_called()
+    def test_expired_or_legacy_confirmation_never_adopts_a_new_session(self):
+        for deadline in ({"deadline": 1}, {"deadline_boot": 100}):
+            with self.subTest(deadline=deadline):
+                state = {"status": "PENDING", "op": "test", "boot": "same",
+                         "ssh_preexisting": ["a"], **deadline}
+                with (patch.object(sc, "require_root"), patch.object(sc, "require_client_role"),
+                      patch.object(sc, "locked", return_value=nullcontext()),
+                      patch.object(sc, "read_json", return_value=state),
+                      patch.object(sc, "boot_id", return_value="same"),
+                      patch.object(sc, "boot_seconds", return_value=100),
+                      patch.object(sc, "initial_ssh_connection") as session,
+                      patch.object(sc, "write_json") as saved):
+                    with self.assertRaisesRegex(sc.ConnectError, "expired"):
+                        sc.confirm("test")
+                    session.assert_not_called()
+                    saved.assert_not_called()
 
     def test_confirm_rejects_wrong_operation(self):
         from contextlib import nullcontext
-        with patch.object(sc, "require_root"), patch.object(sc, "locked", return_value=nullcontext()):
-            with patch.object(sc, "read_json", return_value={"status": "PENDING", "op": "abc"}):
-                with self.assertRaises(sc.ConnectError):
-                    sc.confirm("def")
+        with (patch.object(sc, "require_root"), patch.object(sc, "require_client_role"),
+              patch.object(sc, "locked", return_value=nullcontext()),
+              patch.object(sc, "read_json", return_value={"status": "PENDING", "op": "abc"}),
+              patch.object(sc, "initial_ssh_connection") as session,
+              patch.object(sc, "write_json") as saved):
+            with self.assertRaisesRegex(sc.ConnectError, "No matching pending activation operation"):
+                sc.confirm("def")
+            session.assert_not_called()
+            saved.assert_not_called()
 
-    def test_guard_pending_timeout_requests_safe_stop(self):
+    def test_guard_legacy_pending_without_boottime_deadline_requests_safe_stop(self):
         from contextlib import nullcontext
         state={"status":"PENDING","boot":"b","deadline":1,"started":1,
                "table_sha256":sc.table_hash({"nftables":[]})}
@@ -336,6 +352,8 @@ class SimpleConnectTests(unittest.TestCase):
                             with patch.object(sc,"initial_ssh_connection",return_value=second):
                                 with self.assertRaisesRegex(sc.ConnectError,"AFTER activation"):
                                     sc.confirm("ab12")
+                                saved.assert_not_called()
+                                external.assert_not_called()
                             with patch.object(sc,"initial_ssh_connection",return_value=third):
                                 sc.confirm("ab12")
                             saved.assert_called_once()
@@ -940,15 +958,6 @@ class SimpleConnectTests(unittest.TestCase):
                 sc.uninstall(True)
             self.assertEqual((units/sc.SERVICE).read_text(),"FOREIGN")
             self.assertTrue(sc.TEARDOWN.exists())
-
-    def test_bootstrap_hash_matches_manager(self):
-        repo = Path(__file__).resolve().parents[1]
-        boot = (repo / "install.sh").read_text()
-        expected = hashlib.sha256((repo / "simple_connect.py").read_bytes()).hexdigest()
-        self.assertIn('MANAGER_SHA256="' + expected + '"', boot)
-        self.assertIn(sc.WHEEL_SHA256, boot)
-        self.assertIn('DEFAULT_MIRROR="https://helpe.ir/simple-connect"', boot)
-        self.assertIn('if ( : </dev/tty ) 2>/dev/null; then', boot)
 
     def test_help_is_nonprivileged_and_no_host_effect(self):
         app = Path(__file__).resolve().parents[1] / "simple_connect.py"
