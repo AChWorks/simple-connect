@@ -10,6 +10,7 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from unittest.mock import patch
@@ -27,6 +28,16 @@ def create_key(path: Path, kind: str, bits: int | None = None) -> None:
         raise RuntimeError(proc.stderr)
 
 
+def prepare_keys(root: Path) -> None:
+    hosts, client = root / "hosts", root / "client"
+    hosts.mkdir(mode=0o700)
+    client.mkdir(mode=0o700)
+    for kind, bits in (("ed", None), ("ec", 256), ("rsa", 2048)):
+        create_key(hosts / f"ssh_host_{kind}_key",
+                   {"ed": "ed25519", "ec": "ecdsa", "rsa": "rsa"}[kind], bits)
+    create_key(client / "existing", "ed25519")
+
+
 def main() -> int:
     root = Path(os.environ["SC_PTY_FIXTURE_ROOT"]).resolve()
     role = os.environ["SC_PTY_FIXTURE_ROLE"]
@@ -34,17 +45,17 @@ def main() -> int:
     if role not in ("server", "client") or variant not in ("ed", "ec", "rsa", "none"):
         raise RuntimeError("Unrecognized disposable fixture scenario")
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    hosts = root / "hosts"
-    hosts.mkdir(mode=0o700)
-    client = root / "client"
-    client.mkdir(mode=0o700)
-    hostpaths = {}
-    for kind, bits in (("ed", None), ("ec", 256), ("rsa", 2048)):
-        path = hosts / f"ssh_host_{kind}_key"
-        create_key(path, {"ed": "ed25519", "ec": "ecdsa", "rsa": "rsa"}[kind], bits)
-        hostpaths[kind] = path
+    seed = os.environ.get("SC_PTY_FIXTURE_KEYS")
+    if seed:
+        # Copy into session-private paths; permission and deletion scenarios
+        # must not mutate the seed or any other session's files.
+        for directory in ("hosts", "client"):
+            shutil.copytree(Path(seed) / directory, root / directory)
+    else:
+        prepare_keys(root)
+    hosts, client = root / "hosts", root / "client"
+    hostpaths = {kind: hosts / f"ssh_host_{kind}_key" for kind in ("ed", "ec", "rsa")}
     client_key = client / "existing"
-    create_key(client_key, "ed25519")
     dedicated = client / ".ssh" / "simple_connect_ed25519"
     # Simulate an unsafe or absent preferred host key without touching sshd.
     if variant in ("ec", "rsa", "none"):

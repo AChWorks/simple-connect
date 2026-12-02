@@ -379,32 +379,48 @@ class HostKeyTests(unittest.TestCase):
                     sc.enroll_public_key()
             self.assertEqual(len(snapshot), 1)
 
-    def test_main_menu_is_one_numbered_action_per_line_at_40_columns(self):
-        import os
-        from types import SimpleNamespace
+    def test_menu_layout(self):
         class FakeTTY:
             def isatty(self):
                 return True
-        out = io.StringIO()
-        with patch.object(sc.sys, "stdin", FakeTTY()), (
-             patch.object(sc, "menu_snapshot", return_value={
-                 "role": "SERVER", "state": "SSH SERVER (no tunnel)",
-                 "service": "RUNNING", "guard": "n/a", "remote": "n/a",
-                 "key": "ssh-rsa (offering unverified)", "note": "",
-                 "local": "198.51.100.100 (interface-with-long-name)"})), (
-             patch.object(sc.shutil, "get_terminal_size", return_value=os.terminal_size((40, 24)))), (
-             patch.object(sc, "clear_menu")), (
-             patch("builtins.input", return_value="0")), (
-             contextlib.redirect_stdout(out)):
-            sc.menu()
-        rows = out.getvalue().splitlines()
-        choices = [line for line in rows if re.match(r"^\s+\d+\)", line)]
-        self.assertEqual(len(choices), 13)
-        self.assertEqual({int(re.search(r"\d+", line).group()) for line in choices},
-                         set(range(13)))
-        self.assertTrue(all(len(line) <= 39 for line in rows), rows)
-        self.assertEqual([int(re.search(r"\d+", line).group()) for line in choices],
-                         list(range(1, 13)) + [0])
+
+        def assert_menu(action, role, width, expected):
+            snapshot = {
+                "role": role, "state": {"CLIENT": "DIRECT", "SERVER": "SSH SERVER (no tunnel)"}.get(role, "NOT INSTALLED"),
+                "service": "STOPPED", "guard": "n/a", "remote": "NOT CONFIGURED",
+                "key": "MISSING", "note": "",
+                "local": "198.51.100.100 (interface-with-long-name)",
+            }
+            out = io.StringIO()
+            with (patch.object(sc.sys, "stdin", FakeTTY()),
+                  patch.object(sc, "menu_snapshot", return_value=snapshot),
+                  patch.object(sc.shutil, "get_terminal_size",
+                               return_value=os.terminal_size((width, 24))),
+                  patch.object(sc, "clear_menu"),
+                  patch("builtins.input", return_value="0"),
+                  contextlib.redirect_stdout(out)):
+                action()
+            rows = out.getvalue().splitlines()
+            choices = [line for line in rows if re.match(r"^\s+\d+\)", line)]
+            self.assertEqual([int(re.search(r"\d+", line).group()) for line in choices],
+                             expected)
+            self.assertTrue(all(line.split(")", 1)[1].strip() for line in choices))
+            self.assertTrue(all(len(line) <= width - 1 for line in rows), rows)
+            return {int(line.split(")", 1)[0]): line.split(")", 1)[1].strip()
+                    for line in choices}
+
+        for width in (40, 80):
+            for role in ("SERVER", "CLIENT", "NOT INSTALLED"):
+                with self.subTest(width=width, role=role):
+                    choices = assert_menu(sc.menu, role, width, list(range(1, 13)) + [0])
+                    # Preserve the role distinction rather than one exact
+                    # English button label.
+                    if role == "SERVER":
+                        self.assertIn("CLIENT", choices[4].upper())
+                        self.assertIn("SERVER", choices[12].upper())
+            with self.subTest(width=width, role="SSH ACCESS"):
+                choices = assert_menu(sc.ssh_access_menu, "CLIENT", width, [1, 2, 3, 4, 0])
+                self.assertIn("PUBLIC", choices[1].upper())
 
     def test_server_role_refuses_symlinked_role_even_if_contents_server(self):
         with tempfile.TemporaryDirectory() as d:

@@ -21,15 +21,18 @@ The required PR check `source-and-mirror` uses the actual GitHub merge commit's 
 | Change | Validation |
 | --- | --- |
 | README, AGENTS, Markdown in docs, repository metadata | No tests, syntax checks or builds |
-| Manager | Runtime/CLI/SSH/PTY regression and actual package verification |
-| Installer only | Bash syntax, installer wiring/pins and actual package verification |
+| Python comments/formatting in Manager, with identical AST and interpreter | Syntax and package integrity only; no runtime tests |
+| Literal text in existing menu option/group calls, unchanged behavior | One menu layout regression (all roles, 40/80 columns), syntax and package integrity |
+| Manager behavior | Runtime/CLI/SSH/PTY regression and actual package verification |
+| Installer only | Bash syntax, installer wiring/pins and actual package verification; a manager hash-only update needs no installer behavior retest |
 | Mirror or ZIP builder | Affected packaging tests, syntax and actual package; mirror rejection/rebuild only for mirror changes |
 | Existing test modules / role PTY fixture only | Affected test modules |
-| CI, shared/unknown paths or deleted tests | Full validation to avoid missing a dependency |
+| Manual release workflow only | Actual package verification |
+| PR CI selector/workflow, shared/unknown paths or deleted tests | Full validation to avoid missing a dependency |
 
-Mixed changes combine their checks. The manager is one shared Python module; its runtime and CLI tests remain coupled. Documentation-only PRs still receive the lightweight required status because GitHub branch protection uses a fixed check name. No automatic duplicate push run follows a normal PR merge. If target drift or an exceptional direct update invalidates the relevant PR evidence, run the affected/full checks on the new checkout rather than reusing stale results.
+Mixed changes combine their checks without running a selected test twice. The manager is one shared Python module; behavioral changes remain coupled. The content classifier is intentionally narrow: it compares committed ASTs and file modes, preserves the interpreter, and recognizes only literal display text in direct menu rendering calls. Changes to dispatch, prompts, statuses, role conditions, tone, parameters or dynamic labels take the ordinary runtime path. Menu text still needs a cheap layout check because labels can overflow narrow terminals or obscure role/public-key distinctions. Changes to the rendering functions' behavior must retain full validation; the text-only path assumes those functions remain presentation-only. Exact installer/manager and wheel pins and package checks remain mandatory when executable source bytes change. Documentation-only PRs still receive the lightweight required status because GitHub branch protection uses a fixed check name. No automatic duplicate push run follows a normal PR merge. If target drift or an exceptional direct update invalidates the relevant PR evidence, run the affected/full checks on the new checkout rather than reusing stale results.
 
-Local commands (committed candidate versus base, or explicit full validation):
+Local commands (committed branch changes from the common ancestor of the supplied base, or explicit full validation):
 
 ```bash
 python3 scripts/verify.py --base origin/main
@@ -37,7 +40,7 @@ python3 scripts/verify.py --full
 git diff --check
 ```
 
-Run a single test module directly when developing it, e.g. `python3 -m unittest discover -s tests -p 'test_host_keys.py'`. Do not execute the privileged installer or real network lifecycle for changes unrelated to those behaviors; the existing isolated-host and independent review requirements still apply to privileged network changes.
+The local base mode is not a substitute for hosted merge-result validation and does not classify uncommitted changes. Keep independent test modules in the normal unittest discovery layout; shared helpers use their own files so changes can select their consumers. Run a single test module directly when developing it, e.g. `python3 -m unittest discover -s tests -p 'test_host_keys.py'`. Do not execute the privileged installer or real network lifecycle for changes unrelated to those behaviors; the existing isolated-host and independent review requirements still apply to privileged network changes.
 
 ## Build a candidate distribution
 

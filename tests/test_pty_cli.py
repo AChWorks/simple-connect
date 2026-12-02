@@ -64,11 +64,7 @@ class InteractivePTYTests(unittest.TestCase):
 
             main = read_until(b"Choose:")
             self.assertIn("SIMPLE CONNECT", main)
-            self.assertIn("Show SERVER SSH fingerprints", main)
-            self.assertIn("SETUP", main)
             self.assertNotIn("\x1b[", main)
-            self.assertIn("   1) Setup remote SERVER", main)
-            self.assertIn("   2) Setup Iran CLIENT", main)
             options = [line for line in main.splitlines() if line.strip()
                        and line.lstrip()[:1].isdigit()
                        and ")" in line[:8]]
@@ -84,7 +80,10 @@ class InteractivePTYTests(unittest.TestCase):
 
             access = enter(b"11\n", b"Choose:")
             self.assertIn("SSH ACCESS", access)
-            self.assertIn("Enroll selected PUBLIC key", access)
+            self.assertEqual([int(line.strip().split(")", 1)[0])
+                              for line in access.splitlines()
+                              if line.strip() and line.lstrip()[:1].isdigit()
+                              and ")" in line[:8]], [1, 2, 3, 4, 0])
             back = enter(b"0\n", b"Choose:")
             self.assertIn("MAIN MENU", back)
 

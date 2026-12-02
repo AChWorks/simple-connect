@@ -19,13 +19,15 @@ import termios
 import time
 import unittest
 
+from role_pty_fixture import prepare_keys
+
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests" / "role_pty_fixture.py"
 MANAGER = ROOT / "simple_connect.py"
 
 
 class Session:
-    def __init__(self, role: str, variant: str, width: int, *, color: bool = False):
+    def __init__(self, role: str, variant: str, width: int, *, seed: Path, color: bool = False):
         self.temp = tempfile.TemporaryDirectory(prefix="sc-role-pty-")
         self.root = Path(self.temp.name)
         self.master, slave = pty.openpty()
@@ -37,6 +39,7 @@ class Session:
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 35, width, 0, 0))
         env = {**os.environ, "SC_PTY_FIXTURE_ROOT": str(self.root),
                "SC_PTY_FIXTURE_ROLE": role, "SC_PTY_FIXTURE_VARIANT": variant,
+               "SC_PTY_FIXTURE_KEYS": str(seed),
                "TERM": "xterm-256color" if color else "dumb", "PYTHONUNBUFFERED": "1"}
         if color:
             env.pop("NO_COLOR", None)
@@ -117,16 +120,21 @@ class Session:
 
 
 class InstalledRolePTYTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        seed = tempfile.TemporaryDirectory(prefix="sc-role-pty-keys-")
+        cls.addClassCleanup(seed.cleanup)
+        cls.seed = Path(seed.name)
+        prepare_keys(cls.seed)
+
     def test_server_installed_setup_repeat_menu12_and_algorithm_fallback(self):
         for width in (40, 80):
             for variant, expected in (("ed", "ED25519"), ("ec", "ECDSA"),
                                       ("rsa", "RSA"), ("none", "NO SAFE SUPPORTED")):
-                with self.subTest(width=width, variant=variant), Session("server", variant, width) as s:
+                with self.subTest(width=width, variant=variant), Session("server", variant, width, seed=self.seed) as s:
                     intro = s.expect("Choose:", timeout=25)
                     self.assertIn("PTY_FIXTURE_READY", intro)
                     self.assertIn("SERVER role installed", intro)
-                    self.assertIn("SERVER fingerprints/Advanced", intro)
-                    self.assertIn("Turn ON (CLIENT only)", intro)
                     self.assertNotIn("\x1b[", intro)
                     self.assertIn(expected, intro)
 
@@ -162,11 +170,10 @@ class InstalledRolePTYTests(unittest.TestCase):
 
     def test_colored_role_pty_keeps_menu_order_and_plain_copy_ready_fingerprint(self):
         for width in (40, 80):
-            with self.subTest(width=width), Session("server", "ed", width, color=True) as s:
+            with self.subTest(width=width), Session("server", "ed", width, seed=self.seed, color=True) as s:
                 intro = s.expect("\x1b[0m: ", timeout=25)
                 self.assertIn("\x1b[1;36m", intro)  # group headings
                 self.assertIn("\x1b[1;31m", intro)  # destructive option
-                self.assertIn("SERVER fingerprints/Advanced", intro)
                 # The escape sequence must never be spliced into a shortcut label.
                 plain = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", intro)
                 menu = plain[plain.index("MAIN MENU"):]
@@ -185,13 +192,12 @@ class InstalledRolePTYTests(unittest.TestCase):
 
     def test_client_bad_input_mismatch_retry_and_successful_reentry(self):
         for width in (40, 80):
-            with self.subTest(width=width), Session("client", "ed", width) as s:
+            with self.subTest(width=width), Session("client", "ed", width, seed=self.seed) as s:
                 intro = s.expect("Choose:", timeout=25)
                 key = s.metadata(intro, "KEY")
                 fp = s.metadata(intro, "FP")
                 self.assertIn("Client installed (Direct/OFF)", intro)
                 self.assertIn("DIRECT", intro)
-                self.assertIn("Configure SSH connection", intro)
                 s.send("3\n")
                 s.expect("1/5 SERVER")
                 s.send("8.8.8.8\n")
@@ -247,7 +253,7 @@ class InstalledRolePTYTests(unittest.TestCase):
 
     def test_client_generation_needs_y_and_preserves_cancel_and_enrollment_choice(self):
         for width in (40, 80):
-            with self.subTest(width=width), Session("client", "ed", width) as s:
+            with self.subTest(width=width), Session("client", "ed", width, seed=self.seed) as s:
                 intro = s.expect("Choose:", timeout=25)
                 fp = s.metadata(intro, "FP")
                 dedicated = Path(s.metadata(intro, "DEDICATED"))
@@ -294,7 +300,7 @@ class InstalledRolePTYTests(unittest.TestCase):
 
     def test_client_cancel_ctrl_c_eof_and_non_tty_refusal(self):
         for width in (40, 80):
-            with self.subTest(width=width), Session("client", "ed", width) as s:
+            with self.subTest(width=width), Session("client", "ed", width, seed=self.seed) as s:
                 intro = s.expect("Choose:", timeout=25)
                 s.send("3\n")
                 s.expect("1/5 SERVER")
@@ -321,7 +327,7 @@ class InstalledRolePTYTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             out = subprocess.run([sys.executable, str(FIXTURE)], cwd=ROOT,
                  env={**os.environ, "SC_PTY_FIXTURE_ROOT": d,
-                      "SC_PTY_FIXTURE_ROLE": "client", "SC_PTY_FIXTURE_VARIANT": "ed",
+                      "SC_PTY_FIXTURE_ROLE": "client", "SC_PTY_FIXTURE_VARIANT": "ed", "SC_PTY_FIXTURE_KEYS": str(self.seed),
                       "NO_COLOR": "1", "TERM": "dumb"},
                  stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=25)
             self.assertEqual(out.returncode, 1, out.stderr[-1200:])
