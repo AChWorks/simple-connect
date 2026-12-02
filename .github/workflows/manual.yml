@@ -1,0 +1,47 @@
+name: Manual verification and release assets
+on:
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: Validation scope
+        type: choice
+        options: [release, full]
+        default: release
+permissions:
+  contents: read
+jobs:
+  manual-validation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify full checkout on request
+        if: inputs.scope == 'full'
+        run: python3 scripts/verify.py --full
+      - name: Build verified release assets on request
+        if: inputs.scope == 'release'
+        run: python3 scripts/verify.py --release
+      - name: Stage exact 4-file owner-upload mirror artifact
+        if: inputs.scope == 'release'
+        uses: actions/upload-artifact@v4
+        with:
+          name: simple-connect-mirror
+          path: |
+            dist/simple-connect-mirror/install.sh
+            dist/simple-connect-mirror/simple_connect.py
+            dist/simple-connect-mirror/sshuttle-2.0.0-py3-none-any.whl
+            dist/simple-connect-mirror/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
+      - name: Stage release ZIP and sidecar (not a public release)
+        if: inputs.scope == 'release'
+        uses: actions/upload-artifact@v4
+        with:
+          name: simple-connect-release-assets
+          path: |
+            dist/simple-connect-mirror.zip
+            dist/simple-connect-mirror.zip.sha256
+          if-no-files-found: error
+          retention-days: 14

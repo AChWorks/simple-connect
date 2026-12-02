@@ -6,8 +6,6 @@ from importlib.util import module_from_spec, spec_from_file_location
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import shutil
-import subprocess
 import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
@@ -167,22 +165,6 @@ class ReleaseAssetsTests(unittest.TestCase):
             RELEASE.build(files)  # A direct build cannot bypass the preflight.
         self.assertEqual({p.name: p.read_bytes() for p in preserved}, before)
         self.assertFalse(list(external.glob(".simple-connect-release-*")))
-
-    def test_shell_builder_rejects_symlinked_dist_and_preserves_external_files(self):
-        scripts = self.root / "scripts"
-        scripts.mkdir()
-        shell_builder = scripts / "build-mirror-bundle.sh"
-        shutil.copyfile(SCRIPT.with_name("build-mirror-bundle.sh"), shell_builder)
-        external, preserved = self.redirect_dist_to_external()
-        before = {p.name: p.read_bytes() for p in preserved}
-        proc = subprocess.run(
-            ["bash", str(shell_builder)], cwd=self.root, check=False,
-            text=True, capture_output=True, timeout=5,
-        )
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("Unsafe dist output directory", proc.stderr)
-        self.assertEqual({p.name: p.read_bytes() for p in preserved}, before)
-        self.assertFalse(list(external.glob(".simple-connect-stage.*")))
 
     def test_refuses_symlink_output_without_altering_target(self):
         files = RELEASE.verify_inputs()

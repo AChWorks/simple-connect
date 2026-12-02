@@ -12,19 +12,32 @@ For end-user setup, use the [README](../README.md). This document is for maintai
 
 Upstream sshuttle is **v2.0.0**, installed privately, with its original LGPL-2.1 license preserved in the wheel. The CLIENT supports Debian 13 amd64 and Python >=3.10, <4.0 on both sides of its SSH link. Changes to networking lifecycle require the repository's independent HIGH_ASSURANCE review before merge.
 
-## Verify source and installer
+## Validation scope
 
-When `simple_connect.py` changes, update `readonly MANAGER_SHA256` in `install.sh` in the **same candidate**. The pinned wheel digest must match the actual official distribution; never silently swap or repack it.
+When `simple_connect.py` changes, update `readonly MANAGER_SHA256` in `install.sh` in the same candidate. The pinned wheel digest must match the actual official distribution; never silently swap or repack it.
+
+The required PR check `source-and-mirror` uses the actual GitHub merge commit's first-parent diff. It runs only the affected groups:
+
+| Change | Validation |
+| --- | --- |
+| README, AGENTS, Markdown in docs, repository metadata | No tests, syntax checks or builds |
+| Manager | Runtime/CLI/SSH/PTY regression and actual package verification |
+| Installer only | Bash syntax, installer wiring/pins and actual package verification |
+| Mirror or ZIP builder | Affected packaging tests, syntax and actual package; mirror rejection/rebuild only for mirror changes |
+| Existing test modules / role PTY fixture only | Affected test modules |
+| CI, shared/unknown paths or deleted tests | Full validation to avoid missing a dependency |
+
+Mixed changes combine their checks. The manager is one shared Python module; its runtime and CLI tests remain coupled. Documentation-only PRs still receive the lightweight required status because GitHub branch protection uses a fixed check name. No automatic duplicate push run follows a normal PR merge. If target drift or an exceptional direct update invalidates the relevant PR evidence, run the affected/full checks on the new checkout rather than reusing stale results.
+
+Local commands (committed candidate versus base, or explicit full validation):
 
 ```bash
-python3 -m py_compile simple_connect.py
-bash -n install.sh scripts/build-mirror-bundle.sh
-python3 -m unittest discover -s tests -v
+python3 scripts/verify.py --base origin/main
+python3 scripts/verify.py --full
 git diff --check
-sha256sum simple_connect.py
 ```
 
-The required GitHub Actions `source-and-mirror` check validates the exact PR HEAD under protected `main`. Documentation-only updates do not change the executable review envelope, but they still need normal branch-policy/CI integration.
+Run a single test module directly when developing it, e.g. `python3 -m unittest discover -s tests -p 'test_host_keys.py'`. Do not execute the privileged installer or real network lifecycle for changes unrelated to those behaviors; the existing isolated-host and independent review requirements still apply to privileged network changes.
 
 ## Build a candidate distribution
 
@@ -34,9 +47,9 @@ python3 scripts/build-release-assets.py
 (cd dist && sha256sum -c simple-connect-mirror.zip.sha256)
 ```
 
-Expect an exact, flat four-file directory `dist/simple-connect-mirror/`, plus `dist/simple-connect-mirror.zip` and `dist/simple-connect-mirror.zip.sha256`. The builder checks the manager/installer pins, original wheel license, contents, ZIP consistency and reproducibility. The `dist/` output directory is ignored by Git and must remain inside the checkout, never a symlink to an active web root. CI artifacts are **temporary**, not publicly available release downloads.
+Expect an exact, flat four-file directory `dist/simple-connect-mirror/`, plus `dist/simple-connect-mirror.zip` and `dist/simple-connect-mirror.zip.sha256`. The builders verify manager/installer pins, original wheel license, exact contents and ZIP consistency; packaging regressions verify reproducibility. The `dist/` output directory is ignored by Git and must remain inside the checkout, never a symlink to an active web root. CI artifacts are **temporary**, not publicly available release downloads. Use the **Manual verification and release assets** workflow with `scope=release` on the exact intended commit to build and upload the two staging artifacts; `scope=full` runs full validation without uploading artifacts. Neither mode publishes a release or changes the mirror. The manual job has a distinct check name and cannot substitute for the required PR status.
 
-To publish, verify the final Git commit and version, compare the release tag to that exact commit, upload the two verified release assets and check a fresh public download plus its checksum. Use a descriptive GitHub release title such as `Simple Connect v0.1.5 — Stable`; do not call a tag/release Stable merely because source tests passed. Owner production/release approval and applicable real-host acceptance are separate gates. Set `prerelease=false` only for an approved Stable release.
+To publish, verify the final Git commit and version, compare the release tag to that exact commit, upload the two verified release assets and check a fresh public download plus its checksum. Use a descriptive versioned GitHub release title; do not call a tag/release Stable merely because source tests passed. Owner production/release approval and applicable real-host acceptance are separate gates. Set `prerelease=false` only for an approved Stable release.
 
 The owner HTTPS mirror is a **separate** delivery target: it requires the website administrator's authenticated upload of the exact four files and public HTTPS verification. Never pretend that publishing GitHub assets also updates `helpe.ir`.
 
@@ -45,7 +58,6 @@ The owner HTTPS mirror is a **separate** delivery target: it requires the websit
 Use canonical GitHub objects rather than maintaining historical test narratives in the README:
 
 - [Issue #2 — field/release acceptance and unresolved work](https://github.com/AChWorks/simple-connect/issues/2)
-- [PR #18 — increased sshuttle latency buffer](https://github.com/AChWorks/simple-connect/pull/18)
 - [GitHub Releases](https://github.com/AChWorks/simple-connect/releases)
 - [GitHub Actions](https://github.com/AChWorks/simple-connect/actions)
 

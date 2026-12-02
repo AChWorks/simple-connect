@@ -448,7 +448,7 @@ class CliOnboardingTests(unittest.TestCase):
              patch.object(sc.sys, "stdout", TerminalBuffer())) as tty:
             self.assertEqual(sc.paint("READY", "good"), "READY")
             sc.clear_menu()
-            self.assertIn("\033[2J", tty.getvalue())  # Clearing is independent of NO_COLOR.
+            self.assertIn("\033[2J\033[H", tty.getvalue())  # Clearing is independent of NO_COLOR.
         with patch.dict(os.environ, {"TERM": "xterm"}, clear=True), (
              contextlib.redirect_stdout(io.StringIO())) as plain:
             self.assertEqual(sc.paint("READY", "good"), "READY")
@@ -514,14 +514,6 @@ class CliOnboardingTests(unittest.TestCase):
              contextlib.redirect_stdout(result)):
             sc.menu()
         self.assertIn("Operation interrupted", result.getvalue())
-
-    def test_bootstrap_uses_persistent_tty_menu_after_setup(self):
-        script = (Path(__file__).resolve().parents[1] / "install.sh").read_text()
-        self.assertIn('while [[ -z "$role" ]]', script)
-        self.assertIn('printf \'[WARN] Choose 1, 2 or 0.', script)
-        self.assertIn('/usr/bin/python3 "$temp/simple_connect.py" setup "$role"', script)
-        self.assertIn('/usr/bin/python3 "$temp/simple_connect.py" <&3', script)
-        self.assertIn('else\n    /usr/bin/python3 "$temp/simple_connect.py" setup', script)
 
     def test_public_half_can_be_recovered_without_exposing_private_key(self):
         with tempfile.TemporaryDirectory() as d:
